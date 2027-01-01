@@ -1,0 +1,72 @@
+name: Apple Clang qualifier syntax probe
+on:
+  workflow_dispatch:
+    inputs:
+      xcode:
+        description: Installed Xcode version (standard xcode-27 runner)
+        type: choice
+        required: true
+        default: "27.3"
+        options:
+          - "27.3"
+          - "27.2"
+          - "27.1"
+          - "27.0"
+
+permissions: {}
+
+jobs:
+  probe:
+    runs-on: xcode-27
+    timeout-minutes: 5
+    steps:
+      - name: Test only two synthetic declarations
+        shell: bash
+        env:
+          XCODE_VERSION: ${{ inputs.xcode }}
+        run: |
+          set -euo pipefail
+          case "$XCODE_VERSION" in
+            27.3|27.2|27.1|27.0) ;;
+            *) echo "Unsupported Xcode selection"; exit 3 ;;
+          esac
+          export DEVELOPER_DIR="/Applications/Xcode_$XCODE_VERSION.app/Contents/Developer"
+          if [[ ! -d "$DEVELOPER_DIR" ]]; then
+            echo "Requested Xcode is not installed"
+            exit 3
+          fi
+          xcodebuild -version
+          sw_vers
+          uname -m
+          for sdk in macosx iphoneos; do
+            echo "$sdk SDK version:"
+            xcrun --sdk "$sdk" --show-sdk-version || echo "SDK version unavailable"
+            echo "$sdk SDK build version:"
+            xcrun --sdk "$sdk" --show-sdk-build-version || echo "SDK build version unavailable"
+          done
+          clang_path="$(xcrun --find clang)"
+          "$clang_path" --version
+          scratch="$(mktemp -d)"
+          trap 'rm -f "$scratch/control.c" "$scratch/exact.c"; rmdir "$scratch"' EXIT
+          cat > "$scratch/control.c" <<'EOF'
+          #include <ptrauth.h>
+          struct Probe {int * __ptrauth(ptrauth_key_process_independent_data, 1, ptrauth_string_discriminator("probe")) ptr;};
+          EOF
+          cat > "$scratch/exact.c" <<'EOF'
+          #include <ptrauth.h>
+          struct Probe {int * __ptrauth(ptrauth_key_process_independent_data, 1, ptrauth_string_discriminator("probe"), "authenticates-null-values") ptr;};
+          EOF
+          control_rc=0
+          exact_rc=0
+          "$clang_path" -target arm64e-apple-ios27.0 -mkernel -fsyntax-only -x c "$scratch/control.c" || control_rc=$?
+          "$clang_path" -target arm64e-apple-ios27.0 -mkernel -fsyntax-only -x c "$scratch/exact.c" || exact_rc=$?
+          echo "3-argument baseline exit=$control_rc"
+          echo "4-argument candidate exit=$exact_rc"
+          echo "Syntax acceptance alone does not verify code generation, ABI, semantics, or hardware compatibility."
+          if [[ "$control_rc" != 0 ]]; then
+            echo "INCONCLUSIVE: baseline did not parse"; exit 2
+          fi
+          if [[ "$exact_rc" != 0 ]]; then
+            echo "FOUR_ARGUMENT_PARSE_FAILED"; exit 1
+          fi
+          echo "FOUR_ARGUMENT_PARSE_PASSED"

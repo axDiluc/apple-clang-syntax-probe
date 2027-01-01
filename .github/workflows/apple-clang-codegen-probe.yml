@@ -64,7 +64,11 @@ jobs:
               output="$scratch/$probe.$format"
               (
                 cd "$scratch"
-                "$clang_path" "${common[@]}" "${extra[@]}" "$probe.c" -o "$output"
+                if [[ "$format" == ll ]]; then
+                  "$clang_path" "${common[@]}" -emit-llvm "$probe.c" -o "$output"
+                else
+                  "$clang_path" "${common[@]}" "$probe.c" -o "$output"
+                fi
               ) || status=$?
               echo "$probe $format exit=$status"
               if [[ "$status" == 0 && -s "$output" ]]; then

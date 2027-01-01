@@ -1,0 +1,91 @@
+name: Apple Clang synthetic qualifier codegen comparison
+on:
+  workflow_dispatch:
+    inputs:
+      xcode:
+        description: Installed Xcode version (standard xcode-27 runner)
+        type: choice
+        required: true
+        default: "27.3"
+        options: ["27.3", "27.2", "27.1", "27.0"]
+permissions: {}
+jobs:
+  probe:
+    runs-on: xcode-27
+    timeout-minutes: 5
+    steps:
+      - name: Compare codegen for two synthetic C types
+        shell: bash
+        env:
+          XCODE_VERSION: ${{ inputs.xcode }}
+        run: |
+          set -euo pipefail
+          case "$XCODE_VERSION" in
+            27.3|27.2|27.1|27.0) ;;
+            *) echo "Unsupported Xcode selection"; exit 3 ;;
+          esac
+          export DEVELOPER_DIR="/Applications/Xcode_$XCODE_VERSION.app/Contents/Developer"
+          if [[ ! -d "$DEVELOPER_DIR" ]]; then
+            echo "Requested Xcode is not installed"; exit 3
+          fi
+          xcodebuild -version
+          sw_vers
+          uname -m
+          for sdk in macosx iphoneos; do
+            xcrun --sdk "$sdk" --show-sdk-version || echo "$sdk SDK version unavailable"
+            xcrun --sdk "$sdk" --show-sdk-build-version || echo "$sdk SDK build unavailable"
+          done
+          clang_path="$(xcrun --find clang)"
+          "$clang_path" --version
+          scratch="$(mktemp -d)"
+          trap 'rm -f "$scratch/control.c" "$scratch/exact.c" "$scratch/control.ll" "$scratch/exact.ll" "$scratch/control.s" "$scratch/exact.s"; rmdir "$scratch"' EXIT
+          cat > "$scratch/control.c" <<'EOF'
+          #include <ptrauth.h>
+          struct Probe {int * __ptrauth(ptrauth_key_process_independent_data, 1, ptrauth_string_discriminator("probe")) ptr;};
+          void store_null(struct Probe *p) { p->ptr = 0; }
+          int *read_ptr(const struct Probe *p) { return p->ptr; }
+          void copy_ptr(struct Probe *dst, const struct Probe *src) { dst->ptr = src->ptr; }
+          EOF
+          cat > "$scratch/exact.c" <<'EOF'
+          #include <ptrauth.h>
+          struct Probe {int * __ptrauth(ptrauth_key_process_independent_data, 1, ptrauth_string_discriminator("probe"), "authenticates-null-values") ptr;};
+          void store_null(struct Probe *p) { p->ptr = 0; }
+          int *read_ptr(const struct Probe *p) { return p->ptr; }
+          void copy_ptr(struct Probe *dst, const struct Probe *src) { dst->ptr = src->ptr; }
+          EOF
+          common=(-target arm64e-apple-ios27.0 -mkernel -O1 -x c -S)
+          control_status=0
+          exact_status=0
+          for probe in control exact; do
+            for format in ll s; do
+              extra=()
+              if [[ "$format" == ll ]]; then extra=(-emit-llvm); fi
+              status=0
+              output="$scratch/$probe.$format"
+              (
+                cd "$scratch"
+                "$clang_path" "${common[@]}" "${extra[@]}" "$probe.c" -o "$output"
+              ) || status=$?
+              echo "$probe $format exit=$status"
+              if [[ "$status" == 0 && -s "$output" ]]; then
+                echo "----- $probe $format begins -----"
+                cat "$output"
+                echo "----- $probe $format ends -----"
+              elif [[ "$status" == 0 ]]; then
+                echo "Output missing despite successful exit"; status=4
+              fi
+              if [[ "$status" != 0 ]]; then
+                if [[ "$probe" == control ]]; then control_status=$status; else exact_status=$status; fi
+              fi
+            done
+          done
+          for format in ll s; do
+            if [[ -s "$scratch/control.$format" && -s "$scratch/exact.$format" ]]; then
+              echo "----- $format raw textual diff (metadata may differ) -----"
+              diff -u "$scratch/control.$format" "$scratch/exact.$format" || true
+            fi
+          done
+          echo "Synthetic code generation only. No expected instruction sequence or target ABI is asserted."
+          if [[ "$control_status" != 0 ]]; then echo "INCONCLUSIVE: baseline generation failed"; exit 2; fi
+          if [[ "$exact_status" != 0 ]]; then echo "FOUR_ARGUMENT_CODEGEN_FAILED"; exit 1; fi
+          echo "BOTH_SYNTHETIC_CODEGEN_RUNS_COMPLETED; review emitted IR and assembly."
